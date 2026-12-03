@@ -26,6 +26,13 @@
  * supported and is the normal way to download dives. These additional
  * entry points let a client download or list by logbook id directly, and
  * expose the underlying RPC transport for protocol exploration.
+ *
+ * dc_device_foreach(), suunto_nautic_device_list(),
+ * suunto_nautic_device_download(), suunto_nautic_device_download_summary()
+ * and suunto_nautic_device_fetch_paged() first drop the packets left on the
+ * link since the last call, such as the watch's replies to another app that
+ * has since finished, so that only another app's traffic during the call
+ * makes the device step aside (see suunto_nautic_device_taken_over()).
  */
 
 #ifndef DC_SUUNTO_NAUTIC_H
@@ -48,9 +55,31 @@ extern "C" {
  * 1 when the watch answered the EVA handshake on open. The open still succeeds
  * when only other frames arrived before the link went quiet (a sleeping watch
  * or the tail of an earlier stream), so 0 means the first request may time out.
+ *
+ * The open fails with DC_STATUS_TIMEOUT only when another app is using the
+ * watch: it waits once for the link to go quiet (about 20 s at most) and gives
+ * up if it doesn't, or if another app's traffic answers its hello. The host
+ * can try again later. Any other timeout in the open, such as a write the
+ * transport wasn't ready to take, fails it with DC_STATUS_IO, which the host
+ * can retry at once. A watch that is asleep opens with this returning 0.
  */
 int
 suunto_nautic_device_handshake_acknowledged (dc_device_t *device);
+
+/*
+ * 1 once the device has stepped aside for another app using the watch (a
+ * reply to its request, its hello, or a stream it ended), 0 otherwise. The
+ * call that saw it fails with DC_STATUS_IO, the status a lost link also gives,
+ * after waiting (about 20 s at most) for the other app to finish, or with
+ * DC_STATUS_CANCELLED when the host cancels that wait; a wait for a
+ * notification fails without that wait. From then on the device sends nothing
+ * more: every call fails with DC_STATUS_IO, so the host closes it and opens a
+ * new one, once the other app is done, to carry on.
+ * What was downloaded before is kept for a resume, see
+ * suunto_nautic_device_set_resume().
+ */
+int
+suunto_nautic_device_taken_over (dc_device_t *device);
 
 dc_status_t
 suunto_nautic_device_request (dc_device_t *device, const char *path, dc_buffer_t *response);
@@ -114,9 +143,10 @@ suunto_nautic_device_download_summary (dc_device_t *device, const char *logbook_
 /*
  * Download and decompress a specific logbook entry, given its numeric
  * id as it appears in a "/Logbook/byId/<id>/..." path (e.g.
- * "1787752091"). On success, `raw` holds the decompressed /Data stream as
- * downloaded, with the /Summary SBEM appended, for
- * suunto_nautic_parser_create(), which checks the SBEM0103 magic.
+ * "1787752091"). On success, `raw` holds the dive as dc_device_foreach()
+ * delivers it, for suunto_nautic_parser_create(): SUMMARY_SIZE(4) SUMMARY
+ * PROFILE, the /Summary SBEM with its size in front (uint32 LE), then the
+ * decompressed /Data stream.
  *
  * The download is checked against the size /Logbook/Entries lists for the
  * id. A download that doesn't match it, like any other failure, returns an
@@ -131,8 +161,10 @@ suunto_nautic_device_download (dc_device_t *device, const char *logbook_id, dc_b
  * opens for that watch; NULL detaches it. The device doesn't own it, so it
  * must outlive the device or be detached first.
  *
- * When a listed dive fails to download because the link went or the
- * download was cancelled (DC_STATUS_TIMEOUT, _IO, _NODEVICE, _CANCELLED),
+ * When a listed dive fails to download because the link went, another app
+ * was using the watch (DC_STATUS_IO, after waiting for it to finish; try
+ * again once it is done), or the download was cancelled (DC_STATUS_TIMEOUT,
+ * _IO, _NODEVICE, _CANCELLED),
  * the device keeps the compressed /Data received so far in `resume`. The
  * next download of the same dive, by dc_device_foreach() or
  * suunto_nautic_device_download(), on this device or a later one, fetches
@@ -154,11 +186,24 @@ dc_status_t
 suunto_nautic_device_get_resume (dc_device_t *device, unsigned int id, unsigned int *size);
 
 /*
+ * The number of entries the last dc_device_foreach() left out because they
+ * aren't dives: the watch lists every activity it records, and foreach skips
+ * one whose /Summary names another sport, before its /Data. The by-id
+ * download fetches any entry.
+ */
+dc_status_t
+suunto_nautic_device_get_nondives (dc_device_t *device, unsigned int *count);
+
+/*
  * Value subscriptions (e.g. "/Logbook/UnsynchronisedLogs", "/Sync/BusyState").
  * subscribe writes the resource handle and the current value; the value is
  * Whiteboard-encoded as [type:u16 LE][value...]. wait_notification returns the
  * next pushed value on any subscribed handle, or DC_STATUS_TIMEOUT after
- * `timeout` milliseconds. Not valid while a dive download is in progress.
+ * `timeout` milliseconds without a byte received, which isn't logged as an
+ * error. Another app's replies on the link are skipped meanwhile; its hello,
+ * which ends the session and its subscriptions, fails the wait at once with
+ * DC_STATUS_IO, and suunto_nautic_device_taken_over() then returns 1. Not
+ * valid while a dive download is in progress.
  * unsubscribe also releases the handle when it is a per-id slot.
  */
 dc_status_t
