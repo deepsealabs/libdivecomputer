@@ -53,6 +53,7 @@
 #include "parser-private.h"
 #include "array.h"
 
+#define CHUNK_NONE            0x00 // no record has this id
 #define CHUNK_TIMELINE_BASE   0x01 // [localtime:7 ms LE][utcoffset:int8, quarter hours]
 #define CHUNK_ACTIVITY        0x08 // [timeDelta:2][sportId:1][customModeId: ascii]
 // Suunto sport ids seen on the Nautic/Ocean, from the app's ActivityType:
@@ -138,16 +139,26 @@
 // differs by one, in the /Summary and in the profile alike: on the Nautic S
 // and the Ocean (firmware 2.51 to 2.54), and on the Nautic (2.55.46). The id
 // of the dive header, the first chunk of the /Summary, tells them apart.
+//
+// Firmware 2.58.30 added a record, the sprint lap event, at 0x0B, and every
+// id from there up is one higher than before: seen on the Ocean, in its
+// descriptors too. Its dive header then has the id of the Nautic's, but not
+// the size, which has room for 5 gases and not for 8. The ids of such a layout
+// are read as the ones from before (see suunto_nautic_layout_id), so the
+// CHUNK_* ids and the ids below, other than the header, are always those.
 typedef struct suunto_nautic_layout_t {
 	unsigned int header;   // the dive header
 	unsigned int ngases;   // its gas records, and the cylinders in 0x16
 	unsigned int imu;      // the raw IMU, IMU_SIZE bytes
 	unsigned int features; // the dive route features, FEATURES_SIZE bytes
+	unsigned int added;    // the id of the added record, or 0
 } suunto_nautic_layout_t;
 
 static const suunto_nautic_layout_t suunto_nautic_layouts[] = {
-	{0x20, 5, 0x22, 0x23},
-	{0x21, 8, 0x23, 0x24},
+	{0x20, 5, 0x22, 0x23, 0},
+	{0x21, 8, 0x23, 0x24, 0},
+	// The same header id as the previous one, so it has to come after it.
+	{0x21, 5, 0x22, 0x23, 0x0B},
 };
 
 // The values are kept in the units of the device, and converted when they
@@ -340,6 +351,31 @@ suunto_nautic_sbem_parse (dc_context_t *context, const unsigned char data[], uns
 	return status;
 }
 
+// Find the layout of a dive header: the id of a layout's, with the size the
+// layout needs. Another record with that id is smaller. NULL if there is none.
+static const suunto_nautic_layout_t *
+suunto_nautic_layout_find (unsigned int id, unsigned int size)
+{
+	for (unsigned int i = 0; i < C_ARRAY_SIZE (suunto_nautic_layouts); i++) {
+		if (suunto_nautic_layouts[i].header == id &&
+			size >= HEADER_GAS + suunto_nautic_layouts[i].ngases * HEADER_GAS_SIZE)
+			return suunto_nautic_layouts + i;
+	}
+
+	return NULL;
+}
+
+// The id a chunk had before a record was added to the layout. The added
+// record itself becomes CHUNK_NONE.
+static unsigned int
+suunto_nautic_layout_id (const suunto_nautic_layout_t *layout, unsigned int id)
+{
+	if (layout->added == 0 || id < layout->added)
+		return id;
+
+	return id == layout->added ? CHUNK_NONE : id - 1;
+}
+
 // Decode gradient factors, water type, gas mixes and per-gas cylinder size
 // from the dive header, the first chunk of the /Summary; the other chunks
 // aren't decoded.
@@ -352,20 +388,9 @@ suunto_nautic_parser_summary (dc_context_t *context, unsigned int id, const unsi
 	if (s->nchunks++ != 0)
 		return DC_STATUS_SUCCESS;
 
-	for (unsigned int i = 0; i < C_ARRAY_SIZE (suunto_nautic_layouts); i++) {
-		if (suunto_nautic_layouts[i].header == id) {
-			parser->layout = suunto_nautic_layouts + i;
-			break;
-		}
-	}
-
+	parser->layout = suunto_nautic_layout_find (id, size);
 	if (parser->layout == NULL) {
-		ERROR (context, "Unexpected dive header id (%02x).", id);
-		return DC_STATUS_DATAFORMAT;
-	}
-
-	if (size < HEADER_GAS + parser->layout->ngases * HEADER_GAS_SIZE) {
-		ERROR (context, "Unexpected dive header size (%u).", size);
+		ERROR (context, "Unexpected dive header (%02x %u).", id, size);
 		return DC_STATUS_DATAFORMAT;
 	}
 
@@ -420,17 +445,10 @@ suunto_nautic_isdivesport (unsigned int sport)
 	return sport == SPORT_ID_SCUBA || sport == SPORT_ID_FREEDIVE || sport == SPORT_ID_MERMAIDING;
 }
 
-// Whether a chunk is a dive header: the id of a layout's, with the size the
-// layout needs. Another record with that id is smaller.
 static int
 suunto_nautic_isdiveheader (unsigned int id, unsigned int size)
 {
-	for (unsigned int i = 0; i < C_ARRAY_SIZE (suunto_nautic_layouts); i++) {
-		if (suunto_nautic_layouts[i].header == id)
-			return size >= HEADER_GAS + suunto_nautic_layouts[i].ngases * HEADER_GAS_SIZE;
-	}
-
-	return 0;
+	return suunto_nautic_layout_find (id, size) != NULL;
 }
 
 // See whether the first chunk of the /Summary is a dive header.
@@ -514,7 +532,11 @@ suunto_nautic_parser_activity (dc_context_t *context, unsigned int id, const uns
 		// other diving id is open circuit.
 		parser->sport = data[2];
 		parser->have_sport = 1;
-	} else if (id == CHUNK_EXTENDED_STATUS) {
+	} else if ((id == CHUNK_EXTENDED_STATUS || id == CHUNK_EXTENDED_STATUS + 1) &&
+		size >= STATUS_SIZE (0)) {
+		// The layout isn't known yet, so accept the id with and without the
+		// added record. With it, the id from before is a small battery record,
+		// and without it, the next id is the smaller surface pressure.
 		a->diving = 1;
 	}
 
@@ -617,6 +639,8 @@ suunto_nautic_parser_profile (dc_context_t *context, unsigned int id, const unsi
 	suunto_nautic_profile_t *s = (suunto_nautic_profile_t *) userdata;
 	suunto_nautic_parser_t *parser = s->parser;
 	const suunto_nautic_layout_t *layout = parser->layout;
+
+	id = suunto_nautic_layout_id (layout, id);
 
 	// Advance the clock by this chunk's leading ms delta (all groups
 	// except the timeline base carry one).
