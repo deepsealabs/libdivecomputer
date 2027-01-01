@@ -62,6 +62,7 @@ static int dc_filter_deepblu (const dc_descriptor_t *descriptor, dc_transport_t 
 static int dc_filter_oceans (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata);
 static int dc_filter_divesoft (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata);
 static int dc_filter_cressi (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata);
+static int dc_filter_cressi_davinci (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata);
 static int dc_filter_halcyon (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata);
 static int dc_filter_suunto_nautic (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata);
 static int dc_filter_seac (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata);
@@ -358,6 +359,7 @@ static const dc_descriptor_t g_descriptors[] = {
 	{"Cressi", "Raffaello",    DC_FAMILY_CRESSI_GOA, 6, DC_TRANSPORT_SERIAL | DC_TRANSPORT_BLE, dc_filter_cressi},
 	{"Cressi", "Neon",     DC_FAMILY_CRESSI_GOA, 9, DC_TRANSPORT_SERIAL | DC_TRANSPORT_BLE, dc_filter_cressi},
 	{"Cressi", "Nepto",    DC_FAMILY_CRESSI_GOA, 10, DC_TRANSPORT_SERIAL | DC_TRANSPORT_BLE, dc_filter_cressi},
+	{"Cressi", "Da Vinci", DC_FAMILY_CRESSI_DAVINCI, 0, DC_TRANSPORT_BLE, dc_filter_cressi_davinci},
 	/* Zeagle N2iTiON3 */
 	{"Zeagle",    "N2iTiON3",   DC_FAMILY_ZEAGLE_N2ITION3, 0, DC_TRANSPORT_SERIAL, NULL},
 	{"Apeks",     "Quantum X",  DC_FAMILY_ZEAGLE_N2ITION3, 0, DC_TRANSPORT_SERIAL, NULL},
@@ -954,6 +956,15 @@ dc_filter_cressi (const dc_descriptor_t *descriptor, dc_transport_t transport, c
 	}
 
 	return 1;
+}
+
+static int
+dc_filter_cressi_davinci (const dc_descriptor_t *descriptor, dc_transport_t transport, const void *userdata)
+{
+	(void) descriptor;
+	const char *name = (const char *) userdata;
+	return transport == DC_TRANSPORT_BLE && name && strlen (name) == 8 &&
+		strncmp (name, "DAV", 3) == 0 && strspn (name + 3, "0123456789") == 5;
 }
 
 static int

@@ -45,6 +45,9 @@ extern "C" {
 #define DC_FORMAT_INT64 "%lld"
 #endif
 
+/* Upstream name for the size_t format used by newer backends. */
+#define DC_FORMAT_SIZE DC_PRINTF_SIZE
+
 #ifdef _MSC_VER
 #define strcasecmp _stricmp
 #define strncasecmp _strnicmp
