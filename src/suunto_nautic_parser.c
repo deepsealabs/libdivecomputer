@@ -66,6 +66,7 @@
 #define CHUNK_GPS_ACCURACY    0x0E // [timeDelta:2][dEHPE:int8][dEVPE:int8][?:2]
 #define CHUNK_HEARTRATE       0x0F // [timeDelta:2][hr:uint8 bpm] -- Ocean wrist HR only
 #define CHUNK_BATTERY         0x14 // [timeDelta:2][current:int16][voltage:uint16 mV][charge:uint8 %]
+#define BATTERY_DELTA_SIZE    5u // [timeDelta:2][currentDelta:1][voltageDelta:1][charge:1]
 // The chunks from 0x20 up are in suunto_nautic_layout_t.
 #define IMU_SIZE              24 // [timeDelta:2][algoTS:uint32][accel/gyro/mag X,Y,Z:int16]
 #define FEATURES_SIZE         16 // [timeDelta:2][?:4][f0..f4:uint16]
@@ -639,6 +640,13 @@ suunto_nautic_parser_profile (dc_context_t *context, unsigned int id, const unsi
 	suunto_nautic_profile_t *s = (suunto_nautic_profile_t *) userdata;
 	suunto_nautic_parser_t *parser = s->parser;
 	const suunto_nautic_layout_t *layout = parser->layout;
+
+	// On the shifted layout the old status id carries battery deltas.
+	// A legacy status here would otherwise be skipped, losing the depth.
+	if (layout->added && id == CHUNK_EXTENDED_STATUS && size != BATTERY_DELTA_SIZE) {
+		ERROR (context, "Unexpected battery delta size (%u, expected %u).", size, BATTERY_DELTA_SIZE);
+		return DC_STATUS_DATAFORMAT;
+	}
 
 	id = suunto_nautic_layout_id (layout, id);
 
